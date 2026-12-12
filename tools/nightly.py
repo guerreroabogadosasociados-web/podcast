@@ -12,7 +12,12 @@ BASE=f"https://{OWNER}.github.io/{REPO}"
 W="/tmp/podnightly"
 def _sh(cmd,**k): return subprocess.run(cmd,capture_output=True,text=True,**k)
 def _deps():
-    _sh("pip install -q -U yt-dlp imageio-ffmpeg",shell=True,timeout=120)
+    if _sh(["python","-m","yt_dlp","--version"]).returncode!=0:
+        _sh("pip install -q yt-dlp imageio-ffmpeg",shell=True,timeout=100)
+    try:
+        import imageio_ffmpeg
+    except ImportError:
+        _sh("pip install -q imageio-ffmpeg",shell=True,timeout=60)
     import imageio_ffmpeg; return imageio_ffmpeg.get_ffmpeg_exe()
 def _gh_get(path):
     r,e=run_composio_tool("GITHUB_GET_REPOSITORY_CONTENT",{"owner":OWNER,"repo":REPO,"path":path},account=GH)
@@ -60,11 +65,14 @@ def _meta(vid):
     r=_sh(["python","-m","yt_dlp","--no-warnings","--skip-download","--print-json","--extractor-args","youtube:lang=es",f"https://www.youtube.com/watch?v={vid}"],timeout=60)
     if r.returncode!=0: return None, r.stderr.strip()[-160:]
     return json.loads(r.stdout.strip().splitlines()[-1]), None
-def nightly(budget_s=90, max_videos=3, max_age_days=4, dry_run=False):
+def nightly(budget_s=80, max_videos=3, max_age_days=4, dry_run=False):
     t0=time.time(); FF=_deps(); os.makedirs(W,exist_ok=True)
     eps=json.loads(_gh_get("episodes.json")); pend=json.loads(_gh_get("tools/pending.json")); ch=_gh_get("tools/channel_desc.txt")
     assets=_assets()
-    new=[v for v in _recent_ids() if v not in eps and v not in pend]
+    try: ign=json.loads(_gh_get("tools/ignore.json"))
+    except Exception: ign=[]
+    ign0=len(ign)
+    new=[v for v in _recent_ids() if v not in eps and v not in pend and v not in ign]
     queue=new+[v for v in pend if v not in eps]
     added=[]; skipped=[]; errors=[]; blocked=False
     for vid in queue:
@@ -76,9 +84,11 @@ def nightly(budget_s=90, max_videos=3, max_age_days=4, dry_run=False):
             errors.append((vid,err)); continue
         ts=m.get("release_timestamp") or m.get("timestamp") or 0
         bad = m.get("live_status") in ("is_upcoming","is_live") or (m.get("duration") or 0)<180 or m.get("availability") not in (None,"public")
-        if not is_pend and ts < time.time()-max_age_days*86400: skipped.append((vid,"antiguo")); continue
+        if not is_pend and ts < time.time()-max_age_days*86400:
+            skipped.append((vid,"antiguo")); ign.append(vid); continue
         if bad:
             skipped.append((vid,m.get("live_status") or "corto/no público"))
+            if m.get("live_status")!="is_upcoming": ign.append(vid)
             if is_pend and m.get("live_status")!="is_upcoming" and not dry_run:
                 pend=[p for p in pend if p!=vid]; _gh_put("tools/pending.json",json.dumps(pend),"Quitar de pendientes un video no apto")
             continue
@@ -116,5 +126,6 @@ def nightly(budget_s=90, max_videos=3, max_age_days=4, dry_run=False):
         if is_pend: _gh_put("tools/pending.json",json.dumps(pend),f"Pendientes: quitar {vid}")
         added.append((vid,m.get("title")))
         for f in os.listdir(W): os.remove(f"{W}/{f}")
+    if len(ign)>ign0 and not dry_run: _gh_put("tools/ignore.json",json.dumps(sorted(set(ign))),"Videos que no van al podcast")
     left=[v for v in queue if v not in eps and v not in [s[0] for s in skipped]]
     return {"agregados":added,"omitidos":skipped,"errores":errors,"bloqueo_youtube":blocked,"total_episodios":len(eps),"pendientes_del_año":len([v for v in pend if v not in eps]),"quedan_en_cola":len(left),"segundos":round(time.time()-t0),"dry_run":dry_run}
